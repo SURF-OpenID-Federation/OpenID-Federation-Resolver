@@ -14,9 +14,11 @@ type inflightGroup struct {
 }
 
 type inflightCall struct {
-	done chan struct{}
-	val  *CachedEntityStatement
-	err  error
+	done    chan struct{}
+	val     *CachedEntityStatement
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 func (c *inflightCall) wait(ctx context.Context) (*CachedEntityStatement, error) {
@@ -28,12 +30,14 @@ func (c *inflightCall) wait(ctx context.Context) (*CachedEntityStatement, error)
 	}
 }
 
-func detachResolveContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	base := context.WithoutCancel(ctx)
+func resolveWorkContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
-	return context.WithTimeout(base, timeout)
+	// Detach from the caller's request context so a single cancelled waiter
+	// does not abort work still needed by other waiters. Abandonment of the
+	// *last* waiter cancels this context via releaseWaiter.
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 func (g *inflightGroup) len() int {
@@ -42,20 +46,39 @@ func (g *inflightGroup) len() int {
 	return len(g.m)
 }
 
+func (g *inflightGroup) releaseWaiter(key string, c *inflightCall) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c.waiters--
+	if c.waiters > 0 || c.cancel == nil {
+		return
+	}
+	// Last waiter left before work finished — stop outbound federation fetches
+	// so abandoned resolves cannot hit a conformance suite TA after FINISHED.
+	select {
+	case <-c.done:
+	default:
+		c.cancel()
+	}
+}
+
 func (g *inflightGroup) Do(ctx context.Context, key string, timeout time.Duration, fn func(context.Context) (*CachedEntityStatement, error)) (*CachedEntityStatement, error) {
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*inflightCall)
 	}
 	if c, ok := g.m[key]; ok {
+		c.waiters++
 		g.mu.Unlock()
+		defer g.releaseWaiter(key, c)
 		return c.wait(ctx)
 	}
-	c := &inflightCall{done: make(chan struct{})}
+	c := &inflightCall{done: make(chan struct{}), waiters: 1}
 	g.m[key] = c
+	workCtx, cancel := resolveWorkContext(timeout)
+	c.cancel = cancel
 	g.mu.Unlock()
 
-	workCtx, cancel := detachResolveContext(ctx, timeout)
 	go func() {
 		defer cancel()
 		c.val, c.err = fn(workCtx)
@@ -65,5 +88,6 @@ func (g *inflightGroup) Do(ctx context.Context, key string, timeout time.Duratio
 		g.mu.Unlock()
 	}()
 
+	defer g.releaseWaiter(key, c)
 	return c.wait(ctx)
 }
