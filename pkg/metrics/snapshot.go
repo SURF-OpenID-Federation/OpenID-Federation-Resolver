@@ -85,114 +85,13 @@ func GatherSnapshot() Snapshot {
 	endpointCounts := map[string]float64{}
 
 	for _, mf := range mfs {
-		switch mf.GetName() {
-		case "federation_resolver_uptime_seconds":
-			snap.UptimeSeconds = gaugeValue(mf)
-		case "federation_resolver_active_connections":
-			snap.ActiveConnections = gaugeValue(mf)
-		case "federation_resolver_requests_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.HTTP.RequestsTotal += n
-				labels := labelMap(m)
-				endpointCounts[labels["method"]+" "+labels["endpoint"]] += n
-				switch statusClass(labels["status"]) {
-				case 2:
-					snap.HTTP.Requests2xx += n
-				case 4:
-					snap.HTTP.Requests4xx += n
-				case 5:
-					snap.HTTP.Requests5xx += n
-				}
-			}
-		case "federation_resolver_request_duration_seconds":
-			for _, m := range mf.GetMetric() {
-				h := m.GetHistogram()
-				if h == nil {
-					continue
-				}
-				snap.HTTP.DurationCount += float64(h.GetSampleCount())
-				snap.HTTP.DurationSum += h.GetSampleSum()
-			}
-		case "federation_resolver_entity_resolutions_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.Resolutions.EntityTotal += n
-				if labelMap(m)["status"] == "success" {
-					snap.Resolutions.EntitySuccess += n
-				} else {
-					snap.Resolutions.EntityError += n
-				}
-			}
-		case "federation_resolver_trust_chain_resolutions_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.Resolutions.ChainTotal += n
-				if labelMap(m)["status"] == "success" {
-					snap.Resolutions.ChainSuccess += n
-				} else {
-					snap.Resolutions.ChainError += n
-				}
-			}
-		case "federation_resolver_errors_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.Errors.Total += n
-				labels := labelMap(m)
-				snap.Errors.ByType = append(snap.Errors.ByType, LabeledCount{
-					Label: labels["error_type"] + " / " + labels["operation"],
-					Count: n,
-				})
-			}
-		case "federation_resolver_cache_hits_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.Cache.Hits += n
-				cacheHits[labelMap(m)["cache_name"]] += n
-			}
-		case "federation_resolver_cache_misses_total":
-			for _, m := range mf.GetMetric() {
-				n := counterValue(m)
-				snap.Cache.Misses += n
-				cacheMisses[labelMap(m)["cache_name"]] += n
-			}
-		case "federation_resolver_cache_size":
-			for _, m := range mf.GetMetric() {
-				cacheSize[labelMap(m)["cache_name"]] = gaugeMetricValue(m)
-			}
-		}
+		applyMetricFamily(&snap, mf, cacheHits, cacheMisses, cacheSize, endpointCounts)
 	}
 
 	for name, n := range endpointCounts {
 		snap.HTTP.ByEndpoint = append(snap.HTTP.ByEndpoint, LabeledCount{Label: name, Count: n})
 	}
-
-	names := map[string]struct{}{}
-	for k := range cacheHits {
-		names[k] = struct{}{}
-	}
-	for k := range cacheMisses {
-		names[k] = struct{}{}
-	}
-	for k := range cacheSize {
-		names[k] = struct{}{}
-	}
-	for name := range names {
-		if name == "" {
-			continue
-		}
-		snap.Cache.ByName = append(snap.Cache.ByName, CacheByName{
-			Name:   name,
-			Size:   cacheSize[name],
-			Hits:   cacheHits[name],
-			Misses: cacheMisses[name],
-		})
-	}
-
-	lookups := snap.Cache.Hits + snap.Cache.Misses
-	if lookups > 0 {
-		snap.Cache.HitRatio = snap.Cache.Hits / lookups
-	}
+	finalizeCacheSnapshot(&snap, cacheHits, cacheMisses, cacheSize)
 	return snap
 }
 

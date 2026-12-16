@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -240,93 +239,36 @@ func resolveEntityRawHandler(c *gin.Context) {
 // Trust chain resolution (returns signed JWT per OpenID Federation spec when possible)
 func resolveTrustChainHandler(c *gin.Context) {
 	start := time.Now()
-	entityID := c.Param("entityId")
-
-	// Strip leading slash from wildcard parameter
-	entityID = strings.TrimPrefix(entityID, "/")
-
-	decodedEntityID, err := url.QueryUnescape(entityID)
-	if err != nil {
-		metrics.RecordError("invalid_entity_id", "resolve_trust_chain")
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid entity ID"})
+	decodedEntityID, ok := decodeTrustChainEntityID(c)
+	if !ok {
 		return
 	}
-
 	forceRefresh := c.Query("force_refresh") == "true"
-	trustAnchor := c.Query("trust_anchor")  // Get trust anchor from query
-	rawResponse := c.Query("raw") == "true" // Optional: return raw JSON instead of signed JWT
-
+	trustAnchor := c.Query("trust_anchor")
+	rawResponse := c.Query("raw") == "true"
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
 	defer cancel()
 
 	var trustChain *resolver.CachedTrustChain
+	var err error
 	if trustAnchor != "" {
-		decodedTrustAnchor, uerr := url.QueryUnescape(trustAnchor)
-		if uerr != nil {
-			metrics.RecordError("invalid_trust_anchor", "resolve_trust_chain")
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid trust anchor"})
+		var done bool
+		trustChain, err, done = resolveTrustChainForAnchor(ctx, c, decodedEntityID, trustAnchor, forceRefresh, rawResponse, start)
+		if done {
 			return
 		}
-
-		// Resolve with specific trust anchor
-		trustChain, err = fedResolver.ResolveTrustChainWithAnchor(ctx, decodedEntityID, decodedTrustAnchor, forceRefresh)
-
-		log.Printf("[RESOLVER] Resolved trust chain for %s via trust anchor %s, chain: %v", decodedEntityID, decodedTrustAnchor, trustChain)
-
-		// If resolver is authorized for this trust anchor and no raw response requested,
-		// return signed JWT response per OpenID Federation spec
-		if err == nil && !rawResponse {
-			if fedResolver.IsAuthorizedForTrustAnchor(decodedTrustAnchor) {
-				signedResponse, signErr := fedResolver.CreateSignedTrustChainResponseWithContext(ctx, trustChain, decodedTrustAnchor)
-				if signErr == nil {
-					duration := time.Since(start)
-					metrics.RecordTrustChainDiscovery(decodedEntityID, trustAnchor, "success", duration)
-
-					// Return signed JWT response per OpenID Federation spec Section 8.3.2
-					c.Header("Content-Type", "application/resolve-response+jwt")
-					c.String(http.StatusOK, signedResponse)
-					return
-				}
-				// If signing fails, fall back to raw response
-				log.Printf("[RESOLVER] Failed to create signed response for %s: %v", decodedEntityID, signErr)
-			} else {
-				// Explicitly log when resolver is not authorized to sign for the requested TA — helps operator triage
-				log.Printf("[RESOLVER] Not authorized to sign for trust anchor %s — returning raw JSON response", decodedTrustAnchor)
-			}
-		} else if rawResponse {
-			log.Printf("[RESOLVER] raw=true requested; returning raw JSON response for %s", decodedEntityID)
-		}
 	} else {
-		// Resolve with any trust anchor (existing behavior)
 		trustChain, err = fedResolver.ResolveTrustChain(ctx, decodedEntityID, forceRefresh)
 	}
 	duration := time.Since(start)
-
 	if err != nil || trustChain == nil {
-		if err == nil {
-			err = fmt.Errorf("empty trust chain")
-		}
-		metrics.RecordTrustChainDiscovery(decodedEntityID, trustAnchor, "error", duration)
-		metrics.RecordError("trust_chain_resolution_failed", "resolve_trust_chain")
-		status := http.StatusNotFound
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			status = http.StatusGatewayTimeout
-		}
-		c.JSON(status, gin.H{
-			"error":   "Failed to resolve trust chain",
-			"details": err.Error(),
-		})
+		writeTrustChainError(c, decodedEntityID, trustAnchor, err, duration)
 		return
 	}
-
 	metrics.RecordTrustChainDiscovery(decodedEntityID, trustAnchor, "success", duration)
-
-	// Sanitize: collapse duplicate chain entries by normalized subject/entity
 	if trustChain != nil {
 		trustChain.Chain = resolver.DeduplicateCachedChain(trustChain.Chain)
 	}
-
-	// Return raw JSON response (fallback or when raw=true)
 	c.JSON(http.StatusOK, trustChain)
 }
 
@@ -516,490 +458,44 @@ func debugCachedChainHandler(c *gin.Context) {
 // Federation List Endpoint
 // Queries the trust anchor's federation_list_endpoint per OpenID Federation spec Section 8.2
 func federationListHandler(c *gin.Context) {
-	// Get required trust_anchor parameter per spec
-	trustAnchor := c.Query("trust_anchor")
-	if trustAnchor == "" {
-		metrics.RecordError("missing_trust_anchor", "federation_list")
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":             "invalid_request",
-			"error_description": "Missing required parameter 'trust_anchor'",
-		})
+	decodedTrustAnchor, ok := decodeListTrustAnchor(c)
+	if !ok {
 		return
 	}
-
-	// Get optional parameters per spec Section 8.2.1
 	entityType := c.Query("entity_type")
 	trustMarked := c.Query("trust_marked")
 	trustMarkType := c.Query("trust_mark_type")
 	intermediate := c.Query("intermediate")
 
-	// Validate trust anchor
-	decodedTrustAnchor, err := url.QueryUnescape(trustAnchor)
-	if err != nil {
-		metrics.RecordError("invalid_trust_anchor", "federation_list")
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":             "invalid_request",
-			"error_description": "Invalid trust anchor parameter",
-		})
-		return
-	}
-
-	if !isKnownTrustAnchor(decodedTrustAnchor) {
-		metrics.RecordError("unauthorized_trust_anchor", "federation_list")
-		c.JSON(http.StatusForbidden, gin.H{
-			"error":             "invalid_trust_anchor",
-			"error_description": "The Trust Anchor cannot be found or used",
-		})
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
-	// Resolve the trust anchor entity to get its metadata
 	taEntity, err := fedResolver.ResolveEntity(ctx, decodedTrustAnchor, decodedTrustAnchor, false)
 	if err != nil {
-		metrics.RecordError("trust_anchor_resolution_failed", "federation_list")
-
-		// Check if this is a network connectivity error
-		errMsg := strings.ToLower(err.Error())
-		if strings.Contains(errMsg, "connection refused") ||
-			strings.Contains(errMsg, "no such host") ||
-			strings.Contains(errMsg, "timeout") ||
-			strings.Contains(errMsg, "network is unreachable") ||
-			strings.Contains(errMsg, "connection reset") ||
-			strings.Contains(errMsg, "dial tcp") ||
-			strings.Contains(errMsg, "couldn't connect to server") ||
-			strings.Contains(errMsg, "connection timed out") ||
-			strings.Contains(errMsg, "network unreachable") ||
-			strings.Contains(errMsg, "host unreachable") {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":   "Trust anchor is not reachable",
-				"details": fmt.Sprintf("The trust anchor %s is not accessible from this resolver. Please ensure the trust anchor endpoint is network-reachable or use a different trust anchor.", decodedTrustAnchor),
-			})
-			return
-		}
-
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "Failed to resolve trust anchor",
-			"details": err.Error(),
-		})
+		writeTAResolveError(c, decodedTrustAnchor, err)
 		return
 	}
-
-	// Extract the federation_list_endpoint from the trust anchor's metadata
 	listEndpoint, err := fedResolver.ExtractFederationListEndpoint(taEntity)
 	if err != nil {
-		// If the trust anchor doesn't have a federation_list_endpoint, return empty list
-		// This is allowed per the spec - not all federation entities need to expose list endpoints
 		log.Printf("[FEDERATION_LIST] Trust anchor %s does not have federation_list_endpoint: %v", decodedTrustAnchor, err)
-
-		federationList := gin.H{
-			"iss":             decodedTrustAnchor,
-			"sub":             decodedTrustAnchor,
-			"iat":             time.Now().Unix(),
-			"exp":             time.Now().Add(24 * time.Hour).Unix(),
-			"federation_list": []string{},
-			"metadata": gin.H{
-				"federation_entity": gin.H{
-					"federation_list_endpoint": false,
-				},
-			},
-		}
-
-		c.JSON(http.StatusOK, federationList)
+		writeFederationList(c, decodedTrustAnchor, []string{}, gin.H{"federation_list_endpoint": false})
 		return
 	}
-
-	// Query the federation list endpoint
 	federationMembers, err := fedResolver.QueryFederationListEndpoint(ctx, listEndpoint, entityType, trustMarked, trustMarkType, intermediate)
 	if err != nil {
 		metrics.RecordError("federation_list_query_failed", "federation_list")
 		log.Printf("[FEDERATION_LIST] Federation list endpoint query failed for %s: %v", decodedTrustAnchor, err)
-
-		// For resilience, return empty list when endpoint is temporarily unavailable
-		// This matches the spec's guidance that federation_list_endpoint is optional
-		now := time.Now()
-		federationList := gin.H{
-			"iss":             decodedTrustAnchor,
-			"sub":             decodedTrustAnchor,
-			"iat":             now.Unix(),
-			"exp":             now.Add(24 * time.Hour).Unix(),
-			"federation_list": []string{},
-			"metadata": gin.H{
-				"federation_entity": gin.H{
-					"federation_list_endpoint":        true,
-					"federation_list_endpoint_status": "unavailable",
-					"federation_list_endpoint_error":  err.Error(),
-				},
-			},
-		}
-
-		c.JSON(http.StatusOK, federationList)
-		return
-	}
-
-	// Return federation list as JSON per spec Section 8.2.2
-	now := time.Now()
-	federationList := gin.H{
-		"iss":             decodedTrustAnchor,
-		"sub":             decodedTrustAnchor,
-		"iat":             now.Unix(),
-		"exp":             now.Add(24 * time.Hour).Unix(),
-		"federation_list": federationMembers,
-		"metadata": gin.H{
-			"federation_entity": gin.H{
-				"federation_list_endpoint": true,
-			},
-		},
-	}
-
-	c.JSON(http.StatusOK, federationList)
-}
-
-// Federation Collection Endpoint
-// Implements draft: https://zachmann.github.io/openid-federation-entity-collection/main.html
-
-// collectEntitiesRecursively recursively collects all entities in the federation hierarchy
-func collectEntitiesRecursively(ctx context.Context, fedResolver *resolver.FederationResolver, entityID, trustAnchor string, collected map[string]bool) {
-	// Avoid infinite loops
-	if collected[entityID] {
-		return
-	}
-
-	log.Printf("[COLLECTION] Processing entity: %s", entityID)
-
-	// Resolve the entity to check if it has a federation_list_endpoint
-	entity, err := fedResolver.ResolveEntity(ctx, entityID, trustAnchor, false)
-	if err != nil {
-		log.Printf("[COLLECTION] Failed to resolve entity %s: %v", entityID, err)
-		return
-	}
-
-	// Mark this entity as collected
-	collected[entityID] = true
-
-	// Extract the list endpoint
-	listEndpoint, err := fedResolver.ExtractFederationListEndpoint(entity)
-	if err != nil {
-		log.Printf("[COLLECTION] ExtractFederationListEndpoint failed for %s: %v", entityID, err)
-		// Fallback to boolean check
-		if entity != nil && entity.ParsedClaims != nil {
-			if metadata, ok := entity.ParsedClaims["metadata"].(map[string]interface{}); ok {
-				if fed, ok := metadata["federation_entity"].(map[string]interface{}); ok {
-					if enabled, ok := fed["federation_list_endpoint"].(bool); ok && enabled {
-						listEndpoint = strings.TrimRight(entityID, "/") + "/list"
-					}
-				}
-			}
-		}
-	}
-
-	log.Printf("[COLLECTION] Entity %s has list endpoint: %s", entityID, listEndpoint)
-
-	// If no list endpoint, this entity has no subordinates
-	if listEndpoint == "" {
-		return
-	}
-
-	// Query the list endpoint to get subordinates
-	subordinates, err := fedResolver.QueryFederationListEndpoint(ctx, listEndpoint, "", "", "", "")
-	if err != nil {
-		log.Printf("[COLLECTION] Failed to query list endpoint %s: %v", listEndpoint, err)
-		return
-	}
-
-	log.Printf("[COLLECTION] Entity %s has %d subordinates: %v", entityID, len(subordinates), subordinates)
-
-	// Recursively collect subordinates
-	for _, subID := range subordinates {
-		collectEntitiesRecursively(ctx, fedResolver, subID, trustAnchor, collected)
-	}
-}
-
-func federationCollectionHandler(c *gin.Context) {
-
-	// Unsupported parameters for now (explicit to avoid partial semantics)
-	if len(c.QueryArray("trust_mark_type")) > 0 || c.Query("trust_marked") != "" || c.Query("query") != "" || len(c.QueryArray("entity_claims")) > 0 || len(c.QueryArray("ui_claims")) > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":             "unsupported_parameter",
-			"error_description": "one or more requested parameters are not supported",
+		writeFederationList(c, decodedTrustAnchor, []string{}, gin.H{
+			"federation_list_endpoint":        true,
+			"federation_list_endpoint_status": "unavailable",
+			"federation_list_endpoint_error":  err.Error(),
 		})
 		return
 	}
-
-	trustAnchor := c.Query("trust_anchor")
-	if trustAnchor == "" {
-		if config != nil && len(config.TrustAnchors) == 1 {
-			trustAnchor = config.TrustAnchors[0]
-		} else {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":             "invalid_request",
-				"error_description": "Missing required parameter 'trust_anchor'",
-			})
-			return
-		}
-	}
-
-	decodedTrustAnchor, err := url.QueryUnescape(trustAnchor)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":             "invalid_request",
-			"error_description": "Invalid trust anchor parameter",
-		})
-		return
-	}
-
-	if !isKnownTrustAnchor(decodedTrustAnchor) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error":             "invalid_trust_anchor",
-			"error_description": "The Trust Anchor cannot be found or used",
-		})
-		return
-	}
-
-	// Parse filters/pagination
-	entityTypes := c.QueryArray("entity_type")
-	fromEntityID := c.Query("from_entity_id")
-	limit := 0
-	if limitStr := c.Query("limit"); limitStr != "" {
-		if lim, err := strconv.Atoi(limitStr); err == nil && lim > 0 {
-			limit = lim
-		} else {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":             "invalid_request",
-				"error_description": "Invalid 'limit' parameter",
-			})
-			return
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
-	defer cancel()
-
-	// Parse entity type filters
-	requestedTypes := make(map[string]bool)
-	for _, et := range entityTypes {
-		if et != "" {
-			requestedTypes[et] = true
-		}
-	}
-
-	// Recursively collect all entities in the federation hierarchy
-	allEntityIDs := make(map[string]bool)
-	collectEntitiesRecursively(ctx, fedResolver, decodedTrustAnchor, decodedTrustAnchor, allEntityIDs)
-
-	// Don't include the trust anchor itself
-	delete(allEntityIDs, decodedTrustAnchor)
-
-	// Convert map to slice
-	entityIDs := make([]string, 0, len(allEntityIDs))
-	for id := range allEntityIDs {
-		entityIDs = append(entityIDs, id)
-	}
-	sort.Strings(entityIDs)
-
-	// Build entity info objects
-	entities := make([]map[string]interface{}, 0)
-	for _, id := range entityIDs {
-		stmt, err := fedResolver.ResolveEntity(ctx, id, decodedTrustAnchor, false)
-		if err != nil {
-			log.Printf("[COLLECTION] Failed to resolve entity %s: %v", id, err)
-			continue
-		}
-
-		claims := stmt.ParsedClaims
-		if claims == nil {
-			continue
-		}
-
-		metadata, _ := claims["metadata"].(map[string]interface{})
-		entityTypeList := make([]string, 0)
-		if metadata != nil {
-			for k := range metadata {
-				entityTypeList = append(entityTypeList, k)
-			}
-		}
-		sort.Strings(entityTypeList)
-
-		if len(requestedTypes) > 0 {
-			matched := false
-			for _, et := range entityTypeList {
-				if requestedTypes[et] {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-
-		entityID := stmt.Subject
-		if entityID == "" {
-			if sub, ok := claims["sub"].(string); ok {
-				entityID = sub
-			} else if iss, ok := claims["iss"].(string); ok {
-				entityID = iss
-			} else {
-				entityID = id
-			}
-		}
-
-		info := map[string]interface{}{
-			"entity_id":    entityID,
-			"entity_types": entityTypeList,
-		}
-
-		if metadata != nil {
-			uiInfos := map[string]interface{}{}
-			for _, et := range entityTypeList {
-				if len(requestedTypes) > 0 && !requestedTypes[et] && et != "federation_entity" {
-					continue
-				}
-				if md, ok := metadata[et].(map[string]interface{}); ok {
-					uiInfo := map[string]interface{}{}
-					for _, key := range []string{"display_name", "description", "logo_uri", "policy_uri", "information_uri", "keywords"} {
-						for mk, mv := range md {
-							if mk == key || strings.HasPrefix(mk, key+"#") {
-								uiInfo[mk] = mv
-							}
-						}
-					}
-					if len(uiInfo) > 0 {
-						uiInfos[et] = uiInfo
-					}
-				}
-			}
-			if len(uiInfos) > 0 {
-				info["ui_infos"] = uiInfos
-			}
-		}
-
-		if trustMarks, ok := claims["trust_marks"]; ok {
-			info["trust_marks"] = trustMarks
-		}
-
-		entities = append(entities, info)
-	}
-
-	// Sort and paginate
-	sort.Slice(entities, func(i, j int) bool {
-		return normalizeCollectionEntityID(entities[i]) < normalizeCollectionEntityID(entities[j])
-	})
-
-	startIndex := 0
-	if fromEntityID != "" {
-		normFrom := normalizeCollectionString(fromEntityID)
-		found := false
-		for i, entity := range entities {
-			if normalizeCollectionEntityID(entity) == normFrom {
-				startIndex = i + 1 // Start from the next entity after from_entity_id
-				found = true
-				break
-			}
-		}
-		if !found {
-			c.JSON(http.StatusNotFound, gin.H{
-				"error":             "entity_id_not_found",
-				"error_description": "from_entity_id not found in result set",
-			})
-			return
-		}
-	}
-
-	endIndex := len(entities)
-	nextEntityID := ""
-	if limit > 0 && startIndex+limit < len(entities) {
-		endIndex = startIndex + limit
-		if nextID, ok := entities[endIndex]["entity_id"].(string); ok {
-			nextEntityID = nextID
-		}
-	}
-
-	response := gin.H{
-		"entities":     entities[startIndex:endIndex],
-		"last_updated": time.Now().Unix(),
-	}
-	if nextEntityID != "" {
-		response["next_entity_id"] = nextEntityID
-	}
-
-	c.JSON(http.StatusOK, response)
+	writeFederationList(c, decodedTrustAnchor, federationMembers, gin.H{"federation_list_endpoint": true})
 }
 
-func normalizeCollectionString(value string) string {
-	v := strings.TrimSpace(value)
-	for strings.HasSuffix(v, "/") {
-		v = strings.TrimSuffix(v, "/")
-	}
-	return v
-}
-
-func normalizeCollectionEntityID(entity map[string]interface{}) string {
-	if val, ok := entity["entity_id"].(string); ok {
-		return normalizeCollectionString(val)
-	}
-	return ""
-}
-
-// collectFederationMembers collects entities that are part of the federation
-// In a real implementation, this would query a database maintained by the trust anchor
-func collectFederationMembers(ctx context.Context, trustAnchor string) ([]string, error) {
-	// For now, we'll collect entities from the cache that were resolved via this trust anchor
-	// This is a simplified implementation - in production, trust anchors maintain
-	// authoritative lists of federation members
-
-	members := []string{trustAnchor} // Trust anchor is always a member
-
-	// Include all cached entities that were resolved via this trust anchor
-	// This is more comprehensive than just looking at trust chains
-	cachedEntities := fedResolver.ListCachedEntities()
-	for _, entity := range cachedEntities {
-		// Check if this entity was resolved via our trust anchor
-		// We can determine this by checking if the trust anchor appears in the entity's
-		// authority hints or if it was fetched from the trust anchor
-		if entity.TrustAnchor == trustAnchor || strings.Contains(entity.FetchedFrom, trustAnchor) {
-			// Add the entity if not already present and not the trust anchor itself
-			if entity.EntityID != trustAnchor {
-				found := false
-				for _, member := range members {
-					if member == entity.EntityID {
-						found = true
-						break
-					}
-				}
-				if !found {
-					members = append(members, entity.EntityID)
-				}
-			}
-		}
-	}
-
-	// Also try to get some entities from trust chains (this is approximate)
-	// In a real implementation, this would be a proper database query
-	chains := fedResolver.ListCachedChains()
-	for _, chain := range chains {
-		if chain.TrustAnchor == trustAnchor {
-			// Add the leaf entity if not already present
-			if chain.EntityID != trustAnchor {
-				found := false
-				for _, member := range members {
-					if member == chain.EntityID {
-						found = true
-						break
-					}
-				}
-				if !found {
-					members = append(members, chain.EntityID)
-				}
-			}
-		}
-	}
-
-	log.Printf("[FEDERATION_LIST] Collected %d federation members for trust anchor %s", len(members), trustAnchor)
-	return members, nil
-}
+// Collection helpers live in handlers_collection.go.
 
 // Cache management handlers
 
@@ -1429,88 +925,24 @@ func validateTrustAnchorRegistrationJWT(registration *resolver.TrustAnchorRegist
 	if registration.RegistrationJWT == "" {
 		return fmt.Errorf("registration_jwt is required")
 	}
-
-	// Parse the JWT without verification first to extract claims
-	token, err := jwt.Parse(registration.RegistrationJWT, func(token *jwt.Token) (interface{}, error) {
-		// We'll return the key after extracting it from the token itself
-		return nil, nil
-	})
-
+	claims, err := parseRegistrationJWT(registration.RegistrationJWT)
 	if err != nil {
-		// Try to parse without verification to get claims
-		parser := jwt.NewParser(jwt.WithoutClaimsValidation())
-		token, _, err = parser.ParseUnverified(registration.RegistrationJWT, jwt.MapClaims{})
-		if err != nil {
-			return fmt.Errorf("failed to parse JWT: %w", err)
-		}
+		return err
 	}
-
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return fmt.Errorf("invalid JWT claims")
+	if err := validateRegistrationIdentity(claims, registration.EntityID); err != nil {
+		return err
 	}
-
-	// Validate basic JWT structure
-	issuer, ok := claims["iss"].(string)
-	if !ok {
-		return fmt.Errorf("missing or invalid issuer claim")
+	if err := validateRegistrationTimes(claims); err != nil {
+		return err
 	}
-
-	subject, ok := claims["sub"].(string)
-	if !ok {
-		return fmt.Errorf("missing or invalid subject claim")
-	}
-
-	// For trust anchor self-signed entity statements, iss should equal sub
-	if issuer != subject {
-		return fmt.Errorf("for trust anchor entity statements, issuer must equal subject")
-	}
-
-	// Validate issuer matches the entity ID
-	if issuer != registration.EntityID {
-		return fmt.Errorf("issuer %s does not match entity_id %s", issuer, registration.EntityID)
-	}
-
-	// Check expiration
-	if exp, ok := claims["exp"].(float64); ok {
-		expTime := time.Unix(int64(exp), 0)
-		if time.Now().After(expTime) {
-			return fmt.Errorf("JWT has expired")
-		}
-	} else {
-		return fmt.Errorf("missing or invalid expiration claim")
-	}
-
-	// Check issued at time
-	if iat, ok := claims["iat"].(float64); ok {
-		issuedAt := time.Unix(int64(iat), 0)
-		if time.Now().Before(issuedAt) {
-			return fmt.Errorf("JWT issued in the future")
-		}
-	} else {
-		return fmt.Errorf("missing or invalid issued at claim")
-	}
-
-	// Extract JWKS from the entity statement
 	jwks, err := extractJWKSFromEntityStatement(claims)
 	if err != nil {
 		return fmt.Errorf("failed to extract JWKS: %w", err)
 	}
-
-	// Validate JWT signature using the extracted public keys
-	err = validateJWTSignatureWithJWKS(registration.RegistrationJWT, jwks)
-	if err != nil {
+	if err := validateJWTSignatureWithJWKS(registration.RegistrationJWT, jwks); err != nil {
 		return fmt.Errorf("JWT signature validation failed: %w", err)
 	}
-
-	// Store the extracted JWKS for later use
-	registration.SigningKeys = jwks
-
-	// Extract metadata if present
-	if metadata, ok := claims["metadata"].(map[string]interface{}); ok {
-		registration.Metadata = metadata
-	}
-
+	applyRegistrationClaims(registration, claims, jwks)
 	log.Printf("[RESOLVER] Successfully validated trust anchor registration JWT for %s", registration.EntityID)
 	return nil
 }

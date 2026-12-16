@@ -32,84 +32,13 @@ func applyMetadataPolicy(chain []CachedEntityStatement) (map[string]interface{},
 	if err := checkMetadataPolicyCrit(chain); err != nil {
 		return nil, err
 	}
-
-	var leafMetadata map[string]interface{}
-	if chain[0].ParsedClaims != nil {
-		if md, ok := chain[0].ParsedClaims["metadata"].(map[string]interface{}); ok {
-			leafMetadata = deepCopyAnyMap(md)
-		}
+	leafMetadata := leafMetadataFromChain(chain)
+	entries := collectPolicyEntries(chain)
+	mergeImmediateSuperiorMetadata(leafMetadata, entries)
+	mergedPolicy, err := mergeChainPolicies(entries)
+	if err != nil {
+		return nil, err
 	}
-	if leafMetadata == nil {
-		leafMetadata = make(map[string]interface{})
-	}
-
-	type policyEntry struct {
-		metadataPolicy map[string]interface{}
-		metadata       map[string]interface{}
-	}
-	var entries []policyEntry
-	for i := len(chain) - 1; i >= 1; i-- {
-		ce := chain[i]
-		claims := ce.ParsedClaims
-		if claims == nil {
-			continue
-		}
-		iss, sub := ce.Issuer, ce.Subject
-		if iss == "" {
-			iss, _ = claims["iss"].(string)
-		}
-		if sub == "" {
-			sub, _ = claims["sub"].(string)
-		}
-		if normalizeEntityID(iss) == normalizeEntityID(sub) {
-			continue
-		}
-		entry := policyEntry{}
-		if mp, ok := claims["metadata_policy"].(map[string]interface{}); ok {
-			entry.metadataPolicy = deepCopyAnyMap(mp)
-		}
-		if md, ok := claims["metadata"].(map[string]interface{}); ok {
-			entry.metadata = deepCopyAnyMap(md)
-		}
-		entries = append(entries, entry)
-	}
-
-	if len(entries) > 0 {
-		immediate := entries[len(entries)-1]
-		if immediate.metadata != nil {
-			for entityType, supVal := range immediate.metadata {
-				supMap, ok := supVal.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				if existing, ok := leafMetadata[entityType].(map[string]interface{}); ok {
-					for k, v := range supMap {
-						existing[k] = v
-					}
-					leafMetadata[entityType] = existing
-				} else {
-					leafMetadata[entityType] = deepCopyAnyMap(supMap)
-				}
-			}
-		}
-	}
-
-	var mergedPolicy map[string]interface{}
-	for _, entry := range entries {
-		if entry.metadataPolicy == nil {
-			continue
-		}
-		if mergedPolicy == nil {
-			mergedPolicy = deepCopyAnyMap(entry.metadataPolicy)
-			continue
-		}
-		merged, err := mergePoliciesMaps(mergedPolicy, entry.metadataPolicy)
-		if err != nil {
-			return nil, err
-		}
-		mergedPolicy = merged
-	}
-
 	if mergedPolicy != nil {
 		applied, err := applyPolicyMap(leafMetadata, mergedPolicy)
 		if err != nil {
@@ -210,12 +139,9 @@ func mergeOperatorMaps(upstream, downstream map[string]interface{}) (map[string]
 	for op, downVal := range downstream {
 		switch op {
 		case "value":
-			if upVal, exists := result["value"]; exists {
-				if fmt.Sprintf("%v", upVal) != fmt.Sprintf("%v", downVal) {
-					return nil, fmt.Errorf("policy conflict on 'value' operator")
-				}
+			if err := mergeValueOperator(result, downVal); err != nil {
+				return nil, err
 			}
-			result["value"] = downVal
 		case "add":
 			result["add"] = unionStringSlicesM(toStringSliceM(result["add"]), toStringSliceM(downVal))
 		case "default":
@@ -223,35 +149,17 @@ func mergeOperatorMaps(upstream, downstream map[string]interface{}) (map[string]
 				result["default"] = downVal
 			}
 		case "subset_of":
-			if upVal, exists := result["subset_of"]; exists {
-				up, down := toStringSliceM(upVal), toStringSliceM(downVal)
-				inter := intersectStringSlicesM(up, down)
-				if len(up) > 0 && len(down) > 0 && len(inter) == 0 {
-					return nil, fmt.Errorf("policy conflict: subset_of intersection is empty")
-				}
-				result["subset_of"] = inter
-			} else {
-				result["subset_of"] = toStringSliceM(downVal)
+			if err := mergeIntersectListOperator(result, "subset_of", downVal, "policy conflict: subset_of intersection is empty"); err != nil {
+				return nil, err
 			}
 		case "superset_of":
 			result["superset_of"] = unionStringSlicesM(toStringSliceM(result["superset_of"]), toStringSliceM(downVal))
 		case "one_of":
-			if upVal, exists := result["one_of"]; exists {
-				up, down := toStringSliceM(upVal), toStringSliceM(downVal)
-				inter := intersectStringSlicesM(up, down)
-				if len(up) > 0 && len(down) > 0 && len(inter) == 0 {
-					return nil, fmt.Errorf("policy conflict: one_of intersection is empty")
-				}
-				result["one_of"] = inter
-			} else {
-				result["one_of"] = toStringSliceM(downVal)
+			if err := mergeIntersectListOperator(result, "one_of", downVal, "policy conflict: one_of intersection is empty"); err != nil {
+				return nil, err
 			}
 		case "essential":
-			if upEss, ok := result["essential"].(bool); ok && upEss {
-				result["essential"] = true
-			} else {
-				result["essential"] = downVal
-			}
+			mergeEssentialOperator(result, downVal)
 		default:
 			result[op] = downVal
 		}
@@ -294,57 +202,8 @@ func applyClaimPolicy(metadata, claimPolicy map[string]interface{}, entityType s
 		if !ok {
 			continue
 		}
-		if val, ok := ops["value"]; ok {
-			result[claimName] = val
-			continue
-		}
-		if addRaw, ok := ops["add"]; ok {
-			result[claimName] = unionStringSlicesM(toStringSliceM(result[claimName]), toStringSliceM(addRaw))
-		}
-		if defVal, ok := ops["default"]; ok {
-			if _, exists := result[claimName]; !exists {
-				result[claimName] = defVal
-			}
-		}
-		if subRaw, ok := ops["subset_of"]; ok {
-			if current, exists := result[claimName]; exists {
-				result[claimName] = intersectStringSlicesM(toStringSliceM(current), toStringSliceM(subRaw))
-			}
-		}
-		if oneRaw, ok := ops["one_of"]; ok {
-			if current, exists := result[claimName]; exists {
-				if currentStr, ok := current.(string); ok {
-					allowed := toStringSliceM(oneRaw)
-					found := false
-					for _, a := range allowed {
-						if a == currentStr {
-							found = true
-							break
-						}
-					}
-					if !found {
-						return nil, fmt.Errorf("metadata_policy: %s.%s value %q is not in one_of %v", entityType, claimName, currentStr, allowed)
-					}
-				}
-			}
-		}
-		if supRaw, ok := ops["superset_of"]; ok {
-			if current, exists := result[claimName]; exists {
-				have := map[string]bool{}
-				for _, s := range toStringSliceM(current) {
-					have[s] = true
-				}
-				for _, need := range toStringSliceM(supRaw) {
-					if !have[need] {
-						return nil, fmt.Errorf("metadata_policy: %s.%s does not satisfy superset_of (missing %q)", entityType, claimName, need)
-					}
-				}
-			}
-		}
-		if ess, ok := ops["essential"].(bool); ok && ess {
-			if _, exists := result[claimName]; !exists {
-				return nil, fmt.Errorf("metadata_policy: %s.%s is essential but missing", entityType, claimName)
-			}
+		if err := applyClaimOperators(result, claimName, ops, entityType); err != nil {
+			return nil, err
 		}
 	}
 	return result, nil

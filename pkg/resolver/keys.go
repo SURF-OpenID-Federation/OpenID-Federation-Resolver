@@ -153,38 +153,14 @@ func jwkSetFromKeyManager(ctx context.Context, km keymanager.AdvancedKeyManager)
 		if !ok {
 			continue
 		}
-		j := JWK{}
-		if v, ok := m["kty"].(string); ok {
-			j.KeyType = v
-		}
-		if v, ok := m["kid"].(string); ok {
-			j.KeyID = v
-		}
-		if v, ok := m["alg"].(string); ok {
-			j.Algorithm = v
-		}
-		if v, ok := m["crv"].(string); ok {
-			j.Curve = v
-		}
-		if v, ok := m["n"].(string); ok {
-			j.Modulus = v
-		}
-		if v, ok := m["e"].(string); ok {
-			j.Exponent = v
-		}
-		if v, ok := m["x"].(string); ok {
-			j.XCoordinate = v
-		}
-		if v, ok := m["y"].(string); ok {
-			j.YCoordinate = v
-		}
-		jwks = append(jwks, j)
+		jwks = append(jwks, jwkFromInterfaceMap(m))
 	}
 	if len(jwks) == 0 {
 		return nil
 	}
 	return &JWKSet{Keys: jwks}
 }
+
 
 // Vault (and similar) backends may append a version suffix to the generated kid.
 func resolveVersionedKid(jwksMap map[string]interface{}, generatedKid string) string {

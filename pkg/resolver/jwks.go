@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"strings"
 )
 
 // jwkToRSAPublicKey converts a JWK to RSA public key
@@ -157,54 +156,23 @@ func (r *FederationResolver) fetchJWKSetFromURL(ctx context.Context, url string,
 
 // extractJWKSet extracts JWK Set from entity metadata
 func (r *FederationResolver) extractJWKSet(entity *CachedEntityStatement) (*JWKSet, error) {
-	// First, check if jwks is at the top level of claims (for self-signed entity configurations)
-	jwksRaw, ok := entity.ParsedClaims["jwks"]
-	if ok {
-		// jwks is at the top level
-	} else {
-		// Check in metadata.federation_entity
-		metadata, ok := entity.ParsedClaims["metadata"].(map[string]interface{})
-		if !ok {
-			return nil, fmt.Errorf("no metadata found")
-		}
-
-		federationEntity, ok := metadata["federation_entity"].(map[string]interface{})
-		if !ok {
-			return nil, fmt.Errorf("no federation_entity metadata found")
-		}
-
-		jwksRaw, ok = federationEntity["jwks"]
-		if !ok {
-			return nil, fmt.Errorf("no jwks found in federation_entity metadata")
-		}
+	jwksRaw, err := r.rawJWKSFromEntity(entity)
+	if err != nil {
+		return nil, err
 	}
-
-	// jwksRaw should already be a parsed JSON object, so we can marshal it directly
 	jwksData, err := json.Marshal(jwksRaw)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal jwks: %w", err)
 	}
-
 	var jwks JWKSet
 	if err := json.Unmarshal(jwksData, &jwks); err != nil {
-		// If direct unmarshaling fails, try to handle it as a JWT
 		if jwksStr, ok := jwksRaw.(string); ok {
-			// If it's a JWT string, we need to decode it
-			if strings.Count(jwksStr, ".") == 2 {
-				parts := strings.Split(jwksStr, ".")
-				if len(parts) == 3 {
-					payload, decodeErr := base64.RawURLEncoding.DecodeString(parts[1])
-					if decodeErr == nil {
-						if unmarshalErr := json.Unmarshal(payload, &jwks); unmarshalErr == nil {
-							return &jwks, nil
-						}
-					}
-				}
+			if decoded, ok := jwksFromJWTString(jwksStr); ok {
+				return decoded, nil
 			}
 		}
 		return nil, fmt.Errorf("failed to unmarshal jwks: %w", err)
 	}
-
 	return &jwks, nil
 }
 

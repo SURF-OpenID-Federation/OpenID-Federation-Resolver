@@ -1,0 +1,14 @@
+{
+  "rules": {
+    "coupling": {
+      "internalLeak": {
+        "minFiles": 1000
+      },
+      "concentration": {
+        "fileLines": 2000,
+        "reachShare": 0.90,
+        "sizeShare": 0.5
+      }
+    }
+  }
+}

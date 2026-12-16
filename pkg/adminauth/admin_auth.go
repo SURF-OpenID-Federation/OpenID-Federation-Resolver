@@ -1,17 +1,12 @@
 package adminauth
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rsa"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -395,38 +390,17 @@ func validateBearerToken(rawToken string) error {
 
 func verifyBearerClaims(claims jwt.MapClaims, issuer, audience, requiredScope string) error {
 	now := time.Now()
-
 	if iss, _ := claims.GetIssuer(); iss != issuer {
 		return fmt.Errorf("unexpected issuer")
 	}
-	if audience != "" {
-		aud, err := claims.GetAudience()
-		if err != nil {
-			return fmt.Errorf("invalid audience claim")
-		}
-		found := false
-		for _, a := range aud {
-			if a == audience {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("audience mismatch")
-		}
+	if err := verifyAudience(claims, audience); err != nil {
+		return err
 	}
-	exp, err := claims.GetExpirationTime()
-	if err != nil || exp == nil || now.After(exp.Time) {
-		return fmt.Errorf("token expired")
+	if err := verifyTemporalClaims(claims, now); err != nil {
+		return err
 	}
-	if nbf, err := claims.GetNotBefore(); err == nil && nbf != nil && now.Before(nbf.Time) {
-		return fmt.Errorf("token not active yet")
-	}
-
-	if requiredScope != "" {
-		if !hasRequiredScope(claims, requiredScope) {
-			return fmt.Errorf("required scope %q is missing", requiredScope)
-		}
+	if requiredScope != "" && !hasRequiredScope(claims, requiredScope) {
+		return fmt.Errorf("required scope %q is missing", requiredScope)
 	}
 	return nil
 }
@@ -647,56 +621,9 @@ func jwkToPublicKey(jwk map[string]interface{}) (interface{}, error) {
 	kty, _ := jwk["kty"].(string)
 	switch kty {
 	case "RSA":
-		nStr, _ := jwk["n"].(string)
-		eStr, _ := jwk["e"].(string)
-		if nStr == "" || eStr == "" {
-			return nil, fmt.Errorf("invalid RSA jwk")
-		}
-		nBytes, err := base64.RawURLEncoding.DecodeString(nStr)
-		if err != nil {
-			return nil, err
-		}
-		eBytes, err := base64.RawURLEncoding.DecodeString(eStr)
-		if err != nil {
-			return nil, err
-		}
-		n := new(big.Int).SetBytes(nBytes)
-		e := 0
-		for _, b := range eBytes {
-			e = e<<8 + int(b)
-		}
-		return &rsa.PublicKey{N: n, E: e}, nil
+		return rsaPublicKeyFromJWK(jwk)
 	case "EC":
-		crv, _ := jwk["crv"].(string)
-		xStr, _ := jwk["x"].(string)
-		yStr, _ := jwk["y"].(string)
-		if crv == "" || xStr == "" || yStr == "" {
-			return nil, fmt.Errorf("invalid EC jwk")
-		}
-		xBytes, err := base64.RawURLEncoding.DecodeString(xStr)
-		if err != nil {
-			return nil, err
-		}
-		yBytes, err := base64.RawURLEncoding.DecodeString(yStr)
-		if err != nil {
-			return nil, err
-		}
-		var curve elliptic.Curve
-		switch crv {
-		case "P-256":
-			curve = elliptic.P256()
-		case "P-384":
-			curve = elliptic.P384()
-		case "P-521":
-			curve = elliptic.P521()
-		default:
-			return nil, fmt.Errorf("unsupported EC curve")
-		}
-		return &ecdsa.PublicKey{
-			Curve: curve,
-			X:     new(big.Int).SetBytes(xBytes),
-			Y:     new(big.Int).SetBytes(yBytes),
-		}, nil
+		return ecPublicKeyFromJWK(jwk)
 	default:
 		return nil, fmt.Errorf("unsupported key type")
 	}

@@ -244,58 +244,13 @@ func adminV1Action(method, rel string) string {
 	case "audit":
 		return "audit.list"
 	case "configuration":
-		if len(segs) >= 2 && segs[1] == "statement" {
-			return "configuration.statement"
-		}
-		switch method {
-		case "PUT":
-			return "configuration.replace"
-		case "PATCH":
-			return "configuration.patch"
-		}
+		return adminV1ConfigurationAction(method, segs)
 	case "keys":
-		if len(segs) >= 3 && segs[2] == "rotate" {
-			return "keys.rotate"
-		}
-		if len(segs) == 1 {
-			if method == "POST" {
-				return "keys.create"
-			}
-			return ""
-		}
-		if method == "DELETE" {
-			return "keys.delete"
-		}
+		return adminV1KeysAction(method, segs)
 	case "tokens":
-		if len(segs) == 1 {
-			if method == "POST" {
-				return "tokens.create"
-			}
-			return ""
-		}
-		if method == "DELETE" {
-			return "tokens.revoke"
-		}
+		return adminV1TokensAction(method, segs)
 	case "cache":
-		if len(segs) < 2 {
-			return ""
-		}
-		switch segs[1] {
-		case "clear-all":
-			return "cache.clear_all"
-		case "clear-entities":
-			return "cache.clear_entities"
-		case "clear-chains":
-			return "cache.clear_chains"
-		case "entity":
-			if method == "DELETE" {
-				return "cache.entity.delete"
-			}
-		case "chain":
-			if method == "DELETE" {
-				return "cache.chain.delete"
-			}
-		}
+		return adminV1CacheAction(method, segs)
 	}
 	return ""
 }

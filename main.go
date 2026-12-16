@@ -14,14 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"resolver/pkg/adminauth"
+	"resolver/pkg/metrics"
+	"resolver/pkg/resolver"
+
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/harrykodden/keymanager"
-	"resolver/pkg/adminaudit"
-	"resolver/pkg/adminauth"
-	"resolver/pkg/apitokens"
-	"resolver/pkg/metrics"
-	"resolver/pkg/resolver"
 )
 
 type Config struct {
@@ -68,91 +67,15 @@ var (
 
 func main() {
 	startTime = time.Now()
-
-	// Load configuration
-	if err := loadConfig(); err != nil {
-		log.Fatalf("Failed to load config: %v", err)
-	}
-
-	// Initialize resolver
-	resolverConfig, err := buildResolverConfig()
-	if err != nil {
-		log.Fatalf("Failed to build resolver config: %v", err)
-	}
-
-	// Create KeyManager (Vault if configured, otherwise file store under KEYS_PATH)
-	km, err := newKeyManager()
-	if err != nil {
-		log.Fatalf("Failed to initialize KeyManager: %v", err)
-	}
-
-	fedResolver, err = resolver.NewFederationResolverWithKeyManager(resolverConfig, km)
-	if err != nil {
-		log.Fatalf("Failed to create federation resolver: %v", err)
-	}
-	bootstrapDay2Config()
-	if !config.PublicOnly {
-		if _, err := apitokens.Init(config.DataPath); err != nil {
-			log.Printf("[WARN] API token store: %v", err)
-		}
-		if _, err := adminaudit.Init(config.DataPath); err != nil {
-			log.Printf("[WARN] admin audit store: %v", err)
-		}
-	}
-
+	bootFederationResolver()
 	stopJanitor := make(chan struct{})
 	fedResolver.StartCacheJanitor(stopJanitor, config.CacheSweepInterval)
 	defer close(stopJanitor)
-
-	if config.Service.LogLevel == "debug" || os.Getenv("DEBUG") == "true" {
-		gin.SetMode(gin.DebugMode)
-	} else {
-		gin.SetMode(gin.ReleaseMode)
-	}
-
-	port := getEnvWithDefault("PORT", "8080")
-	publicAddr := fmt.Sprintf("%s:%s", config.Service.Host, port)
-	publicRouter := newHTTPEngine()
-	if config.PublicOnly {
-		setupPublicRoutes(publicRouter)
-		setupNoRoute(publicRouter)
-		log.Printf("PUBLIC_ONLY: protocol routes only on %s", publicAddr)
-	} else if config.AdminPort != "" {
-		setupPublicRoutes(publicRouter)
-		setupNoRoute(publicRouter)
-		log.Printf("Public (federation) listener on %s", publicAddr)
-	} else {
-		setupRoutes(publicRouter)
-	}
-
-	srv := newHTTPServer(publicAddr, publicRouter)
-	go func() {
-		log.Printf("Federation resolver listening on %s", publicAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Failed to start server: %v", err)
-		}
-	}()
-
-	var adminSrv *http.Server
-	if config.AdminPort != "" && !config.PublicOnly {
-		adminAddr := fmt.Sprintf("%s:%s", config.Service.Host, config.AdminPort)
-		adminRouter := newHTTPEngine()
-		setupPublicRoutes(adminRouter)
-		setupAdminRoutes(adminRouter)
-		setupNoRoute(adminRouter)
-		adminSrv = newHTTPServer(adminAddr, adminRouter)
-		go func() {
-			log.Printf("Admin listener (console, ops, TA register, metrics) on %s", adminAddr)
-			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("Failed to start admin server: %v", err)
-			}
-		}()
-	}
-
-	// Start background metric updater
+	configureGinMode()
+	srv := startPublicServer()
+	adminSrv := startAdminServerIfConfigured()
 	go updatePeriodicMetrics()
 
-	// Wait for interrupt signal to gracefully shutdown the server
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
@@ -160,7 +83,6 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Fatal("Server forced to shutdown:", err)
 	}
@@ -169,7 +91,6 @@ func main() {
 			log.Fatal("Admin server forced to shutdown:", err)
 		}
 	}
-
 	log.Println("Server exiting")
 }
 

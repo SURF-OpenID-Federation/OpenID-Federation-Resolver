@@ -88,27 +88,9 @@ func writeConfigPersistError(c *gin.Context, err error) {
 
 func buildConfigurationDocument() map[string]any {
 	doc := map[string]any{}
-	entityID := ""
+	entityID := configDocEntityID()
 	if fedResolver != nil {
-		entityID = fedResolver.EntityID()
-		snap := fedResolver.SnapshotConfig()
-		if snap != nil {
-			if len(snap.AuthorityHints) > 0 {
-				doc["authority_hints"] = append([]string(nil), snap.AuthorityHints...)
-			}
-			if len(snap.TrustAnchors) > 0 {
-				doc["trust_anchor_hints"] = append([]string(nil), snap.TrustAnchors...)
-			}
-			if len(snap.Crit) > 0 {
-				doc["crit"] = append([]string(nil), snap.Crit...)
-			}
-			if len(snap.TrustMarks) > 0 {
-				doc["trust_marks"] = snap.TrustMarks
-			}
-			if snap.MetadataOverlay != nil {
-				doc["metadata"] = snap.MetadataOverlay
-			}
-		}
+		applySnapshotToConfigDoc(doc, fedResolver.SnapshotConfig())
 	} else if config != nil {
 		if len(config.TrustAnchors) > 0 {
 			doc["trust_anchor_hints"] = append([]string(nil), config.TrustAnchors...)
@@ -120,43 +102,9 @@ func buildConfigurationDocument() map[string]any {
 	doc["entity_id"] = strings.TrimRight(entityID, "/")
 	doc["lifetime"] = admin.DefaultLifetime
 	if adminStore != nil {
-		if ov := adminStore.Configuration(); ov != nil {
-			if ov.Lifetime >= 1 {
-				doc["lifetime"] = ov.Lifetime
-			}
-			if ov.UpdatedAt > 0 {
-				doc["updated_at"] = ov.UpdatedAt
-			}
-			if len(ov.Crit) > 0 {
-				doc["crit"] = ov.Crit
-			}
-			if ov.Metadata != nil {
-				doc["metadata"] = ov.Metadata
-			}
-			if ov.TrustMarks != nil {
-				doc["trust_marks"] = ov.TrustMarks
-			}
-			if ov.AuthorityHints != nil {
-				doc["authority_hints"] = ov.AuthorityHints
-			}
-			if ov.TrustAnchorHints != nil {
-				doc["trust_anchor_hints"] = ov.TrustAnchorHints
-			}
-			for k, v := range ov.Extra {
-				if reservedConfigKeys[k] {
-					continue
-				}
-				doc[k] = v
-			}
-		}
+		applyAdminOverlayToConfigDoc(doc, adminStore.Configuration())
 	}
-	if _, ok := doc["metadata"]; !ok && fedResolver != nil {
-		entityID := strings.TrimRight(fedResolver.EntityID(), "/")
-		doc["metadata"] = map[string]any{
-			"federation_entity":   liveFederationEntityMetadata(entityID),
-			"federation_resolver": liveFederationResolverMetadata(entityID),
-		}
-	}
+	ensureLiveMetadata(doc)
 	return doc
 }
 
@@ -194,70 +142,13 @@ func liveFederationResolverMetadata(entityID string) map[string]any {
 }
 
 func persistConfiguration(body map[string]any, replace bool) error {
-	env := envRuntimeConfig()
-	lockedID := strings.TrimRight(env.EntityID, "/")
-	if raw, ok := body["entity_id"].(string); ok && strings.TrimSpace(raw) != "" && !admin.EntityIDsEqual(raw, lockedID) {
-		return errString("entity_id cannot be changed after initialization")
-	}
-	if _, ok := body["trust_mark_issuers"]; ok {
-		return errString("trust_mark_issuers is only valid on a trust_anchor")
-	}
-	if _, ok := body["trust_mark_owners"]; ok {
-		return errString("trust_mark_owners is only valid on a trust_anchor")
-	}
-	if err := rejectSuperiorEndpoints(body["metadata"]); err != nil {
+	if err := validatePersistBody(body); err != nil {
 		return err
 	}
-
-	ov := &admin.ConfigurationOverlay{}
-	if !replace && adminStore != nil {
-		if cur := adminStore.Configuration(); cur != nil {
-			cp := *cur
-			ov = &cp
-		}
+	ov := basePersistOverlay(replace)
+	if err := applyPersistBodyFields(ov, body, replace); err != nil {
+		return err
 	}
-	if v, ok := int64Val(body["lifetime"]); ok {
-		if v < 1 {
-			return errString("lifetime must be a positive number of seconds")
-		}
-		ov.Lifetime = v
-	} else if replace {
-		ov.Lifetime = admin.DefaultLifetime
-	}
-	if v, exists := body["authority_hints"]; exists {
-		ov.AuthorityHints, _ = stringSlice(v)
-	} else if replace {
-		ov.AuthorityHints = []string{}
-	}
-	if v, exists := body["trust_anchor_hints"]; exists {
-		ov.TrustAnchorHints, _ = stringSlice(v)
-	} else if replace {
-		ov.TrustAnchorHints = []string{}
-	}
-	if v, exists := body["crit"]; exists {
-		ov.Crit, _ = stringSlice(v)
-	} else if replace {
-		ov.Crit = nil
-	}
-	if v, exists := body["metadata"]; exists {
-		ov.Metadata = asTypeMetadata(v)
-	} else if replace {
-		ov.Metadata = nil
-	}
-	if v, exists := body["trust_marks"]; exists {
-		ov.TrustMarks = asObjectSlice(v)
-	} else if replace {
-		ov.TrustMarks = nil
-	}
-	extra := map[string]any{}
-	for k, v := range body {
-		if reservedConfigKeys[k] {
-			continue
-		}
-		extra[k] = v
-	}
-	ov.Extra = extra
-
 	if err := applyAdminOverlayToResolver(ov); err != nil {
 		return err
 	}

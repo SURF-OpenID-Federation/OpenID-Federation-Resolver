@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,9 +11,10 @@ import (
 	"strings"
 	"time"
 
+	cache "resolver/pkg/cache"
+
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/harrykodden/keymanager"
-	cache "resolver/pkg/cache"
 )
 
 // JWK represents a JSON Web Key
@@ -144,88 +144,21 @@ func (r *FederationResolver) ResolveEntity(ctx context.Context, entityID, trustA
 
 func (r *FederationResolver) resolveEntity(ctx context.Context, entityID, trustAnchor string, forceRefresh bool) (*CachedEntityStatement, error) {
 	log.Printf("[RESOLVER] Resolving entity %s via trust anchor %s", entityID, trustAnchor)
-
 	if !forceRefresh {
 		if err := r.getUnresolvable(entityID); err != nil {
 			return nil, err
 		}
 	}
-
 	cacheKey := fmt.Sprintf("%s:%s", entityID, trustAnchor)
-
-	// Check cache first (unless force refresh)
 	if !forceRefresh {
-		if cached, found := r.entityCache.Get(cacheKey); found {
-			statement := cached.(*CachedEntityStatement)
-			if time.Now().After(statement.ExpiresAt) {
-				log.Printf("[RESOLVER] Cached entity %s via %s expired at %v, removing from cache", entityID, trustAnchor, statement.ExpiresAt)
-				r.entityCache.Remove(cacheKey)
-				r.forgetCachedEntity(cacheKey)
-			} else {
-				log.Printf("[RESOLVER] Cache hit for entity %s via %s", entityID, trustAnchor)
-				r.rememberCachedEntity(cacheKey, statement)
-				return statement, nil
-			}
+		if statement, ok := r.cachedEntityIfFresh(cacheKey, entityID, trustAnchor); ok {
+			return statement, nil
 		}
 	}
-
-	// Skip federation resolve if entity is the same as trust anchor or is itself a trust anchor
-	// This prevents circular resolution loops
-	isEntityTrustAnchor := false
-	for _, ta := range r.config.TrustAnchors {
-		if entityID == ta {
-			isEntityTrustAnchor = true
-			break
-		}
+	if entityID == trustAnchor || r.entityIsConfiguredTrustAnchor(entityID) {
+		return r.resolveTrustAnchorEntity(ctx, entityID, trustAnchor, cacheKey, forceRefresh)
 	}
-
-	if entityID == trustAnchor || isEntityTrustAnchor {
-		log.Printf("[RESOLVER] Skipping federation resolve for entity %s (is trust anchor), using direct resolve", entityID)
-		// Go directly to direct well-known endpoint
-		statement, err := r.tryDirectResolve(ctx, entityID)
-		if err != nil {
-			if !forceRefresh && isPermanentDirectFailure(err) {
-				r.rememberUnresolvable(entityID, err)
-			}
-			return nil, fmt.Errorf("direct resolve failed for trust anchor %s: %w", entityID, err)
-		}
-		// Cache the result
-		r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-		r.rememberCachedEntity(cacheKey, statement)
-		return statement, nil
-	}
-
-	// Method 1: Try federation resolve endpoint first (if trust anchor has it)
-	var fedErr error
-	statement, err := r.tryFederationResolve(ctx, entityID, trustAnchor)
-	if err == nil {
-		// Cache the result
-		r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-		r.rememberCachedEntity(cacheKey, statement)
-		return statement, nil
-	}
-	fedErr = err
-	if isNotFederationMember(err) {
-		log.Printf("[RESOLVER] Federation resolve: %s is not a member via %s", entityID, trustAnchor)
-	} else {
-		log.Printf("[RESOLVER] Federation resolve failed for %s via %s: %v", entityID, trustAnchor, err)
-	}
-
-	// Method 2: Fall back to direct well-known endpoint
-	statement, err = r.tryDirectResolve(ctx, entityID)
-	if err == nil {
-		// Cache the result
-		r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-		r.rememberCachedEntity(cacheKey, statement)
-		return statement, nil
-	}
-	log.Printf("[RESOLVER] Direct resolve failed for %s: %v", entityID, err)
-
-	if !forceRefresh && shouldNegativeCache([]error{fedErr}, err) {
-		r.rememberUnresolvable(entityID, combineResolveErrors([]error{fedErr}, err))
-	}
-
-	return nil, fmt.Errorf("failed to resolve entity %s via any method", entityID)
+	return r.resolveViaFederationOrDirect(ctx, entityID, trustAnchor, cacheKey, forceRefresh)
 }
 
 // Try federation resolve endpoint
@@ -308,312 +241,89 @@ func (r *FederationResolver) ResolveEntityAny(ctx context.Context, entityID stri
 
 func (r *FederationResolver) resolveEntityAny(ctx context.Context, entityID string, forceRefresh bool) (*CachedEntityStatement, error) {
 	log.Printf("[RESOLVER] Resolving entity %s via any trust anchor", entityID)
-
 	if !forceRefresh {
 		if err := r.getUnresolvable(entityID); err != nil {
 			return nil, err
 		}
 	}
-
 	cacheKey := fmt.Sprintf("%s:any", entityID)
-
-	// Check cache first (unless force refresh)
 	if !forceRefresh {
-		if cached, found := r.entityCache.Get(cacheKey); found {
-			statement := cached.(*CachedEntityStatement)
-			if time.Now().After(statement.ExpiresAt) {
-				log.Printf("[RESOLVER] Cached entity %s via any expired at %v, removing from cache", entityID, statement.ExpiresAt)
-				r.entityCache.Remove(cacheKey)
-				r.forgetCachedEntity(cacheKey)
-			} else {
-				log.Printf("[RESOLVER] Cache hit for entity %s via any", entityID)
-				r.rememberCachedEntity(cacheKey, statement)
-				return statement, nil
-			}
-		}
-	}
-
-	// A configured TA is resolved from its own well-known, not via another
-	// TA's /resolve (and never via /resolve?sub=itself).
-	if r.isConfiguredTrustAnchor(entityID) {
-		statement, err := r.tryDirectResolve(ctx, entityID)
-		if err != nil {
-			return nil, err
-		}
-		r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-		r.rememberCachedEntity(cacheKey, statement)
-		return statement, nil
-	}
-
-	fedErrs := make([]error, 0, len(r.config.TrustAnchors))
-
-	// Try each trust anchor's /resolve only once. Do NOT call ResolveEntity here:
-	// that would re-fetch /.well-known for every TA (noisy for dead subordinates).
-	for _, ta := range r.config.TrustAnchors {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		statement, err := r.tryFederationResolve(ctx, entityID, ta)
-		if err == nil {
-			log.Printf("[RESOLVER] Successfully resolved %s via trust anchor %s", entityID, ta)
-			r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-			r.rememberCachedEntity(cacheKey, statement)
+		if statement, ok := r.cachedEntityIfFresh(cacheKey, entityID, "any"); ok {
 			return statement, nil
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		fedErrs = append(fedErrs, err)
-		if isNotFederationMember(err) {
-			log.Printf("[RESOLVER] %s not a member of %s", entityID, ta)
-		} else {
-			log.Printf("[RESOLVER] Federation resolve failed for %s via %s: %v", entityID, ta, err)
-		}
 	}
-
+	if r.isConfiguredTrustAnchor(entityID) {
+		return r.resolveConfiguredTADirect(ctx, entityID, cacheKey)
+	}
+	statement, fedErrs, err := r.resolveViaAnyTrustAnchor(ctx, entityID, cacheKey)
+	if err != nil {
+		return nil, err
+	}
+	if statement != nil {
+		return statement, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	// One direct well-known attempt after all TA /resolve attempts.
 	log.Printf("[RESOLVER] Trust-anchor /resolve exhausted, trying direct resolution once for %s", entityID)
-	statement, err := r.tryDirectResolve(ctx, entityID)
+	statement, err = r.tryDirectResolve(ctx, entityID)
 	if err == nil {
 		log.Printf("[RESOLVER] Direct resolution successful for %s", entityID)
-		r.entityCache.Set(cacheKey, statement, time.Until(statement.ExpiresAt))
-		r.rememberCachedEntity(cacheKey, statement)
+		r.cacheResolvedEntity(cacheKey, statement)
 		return statement, nil
 	}
 	log.Printf("[RESOLVER] Direct resolution failed for %s: %v", entityID, err)
-
 	combined := combineResolveErrors(fedErrs, err)
 	if !forceRefresh && shouldNegativeCache(fedErrs, err) {
 		r.rememberUnresolvable(entityID, combined)
 	}
-
 	log.Printf("[RESOLVER] All resolution methods failed for %s", entityID)
 	return nil, fmt.Errorf("could not resolve entity %s through any method: %w", entityID, combined)
 }
 
 func (r *FederationResolver) ResolveTrustChain(ctx context.Context, entityID string, forceRefresh bool) (*CachedTrustChain, error) {
 	log.Printf("[RESOLVER] Resolving trust chain for %s", entityID)
-
 	cacheKey := entityID
-
-	// Check cache first (unless force refresh)
 	if !forceRefresh {
-		if cached, found := r.chainCache.Get(cacheKey); found {
-			chain := cached.(*CachedTrustChain)
-			if time.Now().After(chain.ExpiresAt) {
-				log.Printf("[RESOLVER] Cached trust chain for %s expired at %v, removing from cache", entityID, chain.ExpiresAt)
-				r.chainCache.Remove(cacheKey)
-			} else {
-				log.Printf("[RESOLVER] Cache hit for trust chain %s", entityID)
-				// If any entity within the cached chain is expired, treat the cached chain as expired
-				for _, ent := range chain.Chain {
-					if time.Now().After(ent.ExpiresAt) {
-						log.Printf("[RESOLVER] Cached trust chain for %s contains expired entity %s, removing cached chain", entityID, ent.EntityID)
-						r.chainCache.Remove(cacheKey)
-						// fallthrough to rebuild
-						goto rebuild
-					}
-				}
-				return chain, nil
-			}
-		}
-	rebuild:
-	}
-
-	// Among configured TAs that can validate this entity, keep the shortest
-	// chain. A TA may itself be a subordinate of another configured TA
-	// (poc2 TA under eduGAIN); without an explicit trust_anchor we stop at
-	// the nearest one rather than walking to the top.
-	var best *CachedTrustChain
-	var lastErr error
-	for _, trustAnchor := range r.config.TrustAnchors {
-		log.Printf("[RESOLVER] Trying to build trust chain via trust anchor: %s", trustAnchor)
-
-		chain, err := r.ResolveTrustChainWithAnchor(ctx, entityID, trustAnchor, forceRefresh)
-		if err != nil {
-			log.Printf("[RESOLVER] Trust chain via %s failed: %v", trustAnchor, err)
-			lastErr = err
-			continue
-		}
-		if chain == nil || chain.Status != "valid" || len(chain.Chain) == 0 {
-			if chain != nil {
-				lastErr = fmt.Errorf("trust chain via %s: %s", trustAnchor, chain.Status)
-			}
-			continue
-		}
-		if best == nil || len(chain.Chain) < len(best.Chain) {
-			best = chain
+		if chain, ok := r.cachedTrustChainIfFresh(cacheKey, entityID); ok {
+			return chain, nil
 		}
 	}
-
+	best, lastErr := r.pickShortestValidTrustChain(ctx, entityID, forceRefresh)
 	if best != nil {
 		r.StoreCachedChain(best)
 		log.Printf("[RESOLVER] Resolved trust chain for %s via nearest TA %s (%d statements)", entityID, best.TrustAnchor, len(best.Chain))
 		return best, nil
 	}
-
-	// If all trust anchors failed, return error chain
-	log.Printf("[RESOLVER] Failed to build trust chain for %s via any trust anchor", entityID)
-	errorChain := &CachedTrustChain{
-		EntityID:    entityID,
-		TrustAnchor: "",
-		Status:      "error",
-		CachedAt:    time.Now(),
-		ExpiresAt:   time.Now().Add(time.Minute),
-		Chain:       []CachedEntityStatement{},
-	}
-	r.StoreCachedChain(errorChain)
-
-	if lastErr != nil {
-		return errorChain, fmt.Errorf("failed to build trust chain: %w", lastErr)
-	}
-	return errorChain, fmt.Errorf("failed to build trust chain for %s", entityID)
+	return r.errorTrustChain(entityID, lastErr)
 }
 
 // ResolveTrustChainWithAnchor resolves a trust chain for a specific trust anchor
 func (r *FederationResolver) ResolveTrustChainWithAnchor(ctx context.Context, entityID, trustAnchor string, forceRefresh bool) (*CachedTrustChain, error) {
 	log.Printf("[RESOLVER] Resolving trust chain for %s with specific trust anchor %s", entityID, trustAnchor)
-
-	// Use both entityID and trustAnchor as cache key
 	cacheKey := fmt.Sprintf("%s:%s", entityID, trustAnchor)
-
-	// Check cache first (unless force refresh)
 	if !forceRefresh {
-		if cached, found := r.chainCache.Get(cacheKey); found {
-			ch := cached.(*CachedTrustChain)
-			if ch.Status == "error" && len(ch.Chain) == 0 {
-				r.chainCache.Remove(cacheKey)
-			} else {
-				log.Printf("[RESOLVER] Cache hit for trust chain %s with anchor %s", entityID, trustAnchor)
-				return ch, nil
-			}
+		if ch, ok := r.cachedAnchorChain(cacheKey, entityID, trustAnchor); ok {
+			return ch, nil
 		}
 	}
-
 	if normalizeEntityID(entityID) == normalizeEntityID(trustAnchor) {
-		ec, err := r.tryDirectResolve(ctx, entityID)
-		if err != nil {
-			if isContextError(err) {
-				return nil, err
-			}
-			return &CachedTrustChain{
-				EntityID:    entityID,
-				TrustAnchor: trustAnchor,
-				Status:      "error",
-				CachedAt:    time.Now(),
-				ExpiresAt:   time.Now().Add(time.Minute),
-			}, nil
-		}
-		out := &CachedTrustChain{
-			EntityID:    entityID,
-			TrustAnchor: trustAnchor,
-			Status:      "valid",
-			Chain:       []CachedEntityStatement{*ec},
-			CachedAt:    time.Now(),
-			ExpiresAt:   time.Now().Add(24 * time.Hour),
-		}
-		if err := r.validateTrustChain(ctx, out.Chain); err != nil {
-			if isContextError(err) {
-				return nil, err
-			}
-			out.Status = "invalid"
-		}
-		r.StoreCachedChain(out)
-		return out, nil
+		return r.selfTrustChain(ctx, entityID, trustAnchor)
 	}
-
-	var chain []CachedEntityStatement
-	var resultTrustAnchor string
-	var err error
-
-	// Prefer TA /resolve pre-built chain, then complete missing TA→intermediary / TA EC hops.
-	chain, err = r.tryFederationTrustChainResolve(ctx, entityID, trustAnchor)
-	if err == nil {
-		resultTrustAnchor = trustAnchor
-		log.Printf("[RESOLVER] Federation trust chain resolve succeeded for %s via %s (%d entries)", entityID, trustAnchor, len(chain))
-	} else {
-		if isContextError(err) || ctx.Err() != nil {
+	chain, resultTrustAnchor, err := r.buildAnchorTrustChain(ctx, entityID, trustAnchor, forceRefresh)
+	if err != nil {
+		if isContextError(err) {
 			return nil, err
-		}
-		log.Printf("[RESOLVER] Federation trust chain resolve failed for %s via %s: %v; falling back to authority_hints walk", entityID, trustAnchor, err)
-		chain, resultTrustAnchor, err = r.buildTrustChainWithAnchor(ctx, entityID, trustAnchor, forceRefresh, make(map[string]bool))
-		if err != nil {
-			log.Printf("[RESOLVER] Failed to build trust chain for %s with anchor %s: %v", entityID, trustAnchor, err)
-			if isContextError(err) {
-				return nil, err
-			}
-			return &CachedTrustChain{
-				EntityID:    entityID,
-				TrustAnchor: trustAnchor,
-				Status:      "error",
-				CachedAt:    time.Now(),
-				ExpiresAt:   time.Now().Add(time.Minute),
-			}, nil
-		}
-	}
-
-	// Verify the result trust anchor matches requested
-	if normalizeEntityID(resultTrustAnchor) != normalizeEntityID(trustAnchor) {
-		log.Printf("[RESOLVER] Trust anchor mismatch: requested %s, got %s", trustAnchor, resultTrustAnchor)
-		errorChain := &CachedTrustChain{
-			EntityID:    entityID,
-			TrustAnchor: trustAnchor,
-			Status:      "invalid",
-			CachedAt:    time.Now(),
-			ExpiresAt:   time.Now().Add(time.Minute),
-			Chain:       []CachedEntityStatement{},
-		}
-		r.StoreCachedChain(errorChain)
-		return errorChain, nil
-	}
-
-	// Defensive: complete any still-missing TA hops (e.g. cached partials)
-	if completed, cerr := r.completeChainToTrustAnchor(ctx, chain, entityID, trustAnchor); cerr == nil {
-		chain = completed
-	} else {
-		log.Printf("[RESOLVER] Trust chain for %s via %s is incomplete: %v", entityID, trustAnchor, cerr)
-		if isContextError(cerr) {
-			return nil, cerr
 		}
 		return &CachedTrustChain{
 			EntityID:    entityID,
 			TrustAnchor: trustAnchor,
-			Status:      "invalid",
+			Status:      "error",
 			CachedAt:    time.Now(),
 			ExpiresAt:   time.Now().Add(time.Minute),
-			Chain:       chain,
 		}, nil
 	}
-
-	// Create the cached trust chain
-	cachedChain := &CachedTrustChain{
-		EntityID:    entityID,
-		TrustAnchor: trustAnchor,
-		Status:      "valid",
-		CachedAt:    time.Now(),
-		Chain:       chain,
-	}
-
-	// Validate the trust chain signatures
-	if err := r.validateTrustChain(ctx, chain); err != nil {
-		log.Printf("[RESOLVER] Trust chain validation failed for %s with anchor %s: %v", entityID, trustAnchor, err)
-		if isContextError(err) {
-			return nil, err
-		}
-		cachedChain.Status = "invalid"
-	} else {
-		log.Printf("[RESOLVER] Trust chain validation successful for %s with anchor %s", entityID, trustAnchor)
-	}
-
-	// Cache the result (StoreCachedChain sets TTL from min JWT exp and writes both keys)
-	r.StoreCachedChain(cachedChain)
-
-	log.Printf("[RESOLVER] Successfully built trust chain for %s with anchor %s (%d entities)", entityID, trustAnchor, len(chain))
-	return cachedChain, nil
+	return r.finalizeAnchorTrustChain(ctx, entityID, trustAnchor, chain, resultTrustAnchor)
 }
 
 // buildTrustChain recursively builds a trust chain by following authority hints
@@ -938,244 +648,48 @@ func (r *FederationResolver) tryFederationTrustChainResolve(ctx context.Context,
 // tryTrustChainFallback attempts to build trust chain when federation response has empty trust_chain
 func (r *FederationResolver) tryTrustChainFallback(ctx context.Context, topClaims map[string]interface{}, requestedEntity, trustAnchor string) ([]CachedEntityStatement, error) {
 	log.Printf("[DEBUG] Trying trust chain fallback for entity %s via trust anchor %s", requestedEntity, trustAnchor)
-
-	// Check if we have the required fields
-	reqEntityNorm := normalizeEntityID(requestedEntity)
-	topSub, ok := topClaims["sub"].(string)
-	if !ok {
-		return nil, fmt.Errorf("no sub claim in top-level response")
-	}
-
-	topTA, ok := topClaims["trust_anchor"].(string)
-	if !ok {
-		return nil, fmt.Errorf("no trust_anchor claim in top-level response")
-	}
-
-	if normalizeEntityID(topSub) != reqEntityNorm {
-		return nil, fmt.Errorf("top-level sub (%s) does not match requested entity (%s)", topSub, requestedEntity)
-	}
-
-	// Try direct resolve to trust anchor
-	resolveURL := fmt.Sprintf("%s/resolve?sub=%s", topTA, url.QueryEscape(requestedEntity))
-
-	// Map URL for internal Docker networking
-	resolveURL = r.mapURL(resolveURL)
-	if err := validateFetchURL(resolveURL, r.config != nil && r.config.AllowPrivateNetworks); err != nil {
+	reqEntityNorm, _, topTA, err := trustChainFallbackClaims(topClaims, requestedEntity)
+	if err != nil {
 		return nil, err
 	}
-
-	log.Printf("[DEBUG] Trying direct TA resolve fallback: %s", resolveURL)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", resolveURL, nil)
+	stmt, resolveURL, claims, err := r.fetchTrustChainFallbackStatement(ctx, topTA, requestedEntity)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create fallback request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Accept", "application/entity-statement+jwt, application/jwt, */*")
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		log.Printf("[WARN] TA fallback resolve failed: %v", err)
-		return nil, fmt.Errorf("fallback resolve failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read fallback response: %w", err)
-	}
-
-	snippet := string(body)
-	if len(snippet) > 512 {
-		snippet = snippet[:512]
-	}
-	log.Printf("[DEBUG] TA fallback response status=%d snippet=%s", resp.StatusCode, snippet)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fallback resolve returned status %d", resp.StatusCode)
-	}
-
-	stmt := strings.TrimSpace(string(body))
-	claims, err := claimsMapFromJWT(stmt)
-	if err != nil {
-		log.Printf("[WARN] Failed to parse fallback JWT: %v", err)
-		return nil, fmt.Errorf("failed to parse fallback statement: %w", err)
-	}
-
-	iss, _ := claims["iss"].(string)
-	sub, _ := claims["sub"].(string)
-	if normalizeEntityID(iss) != normalizeEntityID(topTA) || normalizeEntityID(sub) != reqEntityNorm {
-		log.Printf("[WARN] Fallback statement has unexpected iss/sub (iss=%s sub=%s)", iss, sub)
-		return nil, fmt.Errorf("fallback statement has wrong issuer/subject")
-	}
-
-	// Create subordinate entity
-	subordinate := &CachedEntityStatement{
-		EntityID:     sub,
-		Statement:    stmt,
-		ParsedClaims: claims,
-		Issuer:       iss,
-		Subject:      sub,
-		TrustAnchor:  topTA,
-		CachedAt:     time.Now(),
-		ExpiresAt:    time.Now().Add(time.Hour),
-		FetchedFrom:  resolveURL,
-		Validated:    false,
-	}
-
-	// Try to get TA's own statement
-	taStmt, err := r.tryDirectResolve(ctx, topTA)
-	if err != nil {
-		log.Printf("[WARN] Failed to get TA statement: %v", err)
-		// Try to prepend self-signed leaf if available
-		if selfSigned, err2 := r.ResolveEntity(ctx, requestedEntity, requestedEntity, false); err2 == nil && selfSigned != nil {
-			return []CachedEntityStatement{*selfSigned, *subordinate}, nil
-		}
-		// Return just the subordinate
-		return []CachedEntityStatement{*subordinate}, nil
-	}
-
-	// Try to prepend self-signed leaf if available
-	if selfSigned, err2 := r.ResolveEntity(ctx, requestedEntity, requestedEntity, false); err2 == nil && selfSigned != nil {
-		// Avoid prepending if an equivalent issuer+subject already exists in subordinate or taStmt
-		leafKey := normalizeEntityID(selfSigned.Issuer) + " " + normalizeEntityID(selfSigned.Subject)
-		subordinateKey := normalizeEntityID(subordinate.Issuer) + " " + normalizeEntityID(subordinate.Subject)
-		taKey := normalizeEntityID(taStmt.Issuer) + " " + normalizeEntityID(taStmt.Subject)
-		if leafKey != subordinateKey && leafKey != taKey {
-			return []CachedEntityStatement{*selfSigned, *subordinate, *taStmt}, nil
-		}
-		// If duplicate, just return subordinate+taStmt (they already include the leaf)
-		return []CachedEntityStatement{*subordinate, *taStmt}, nil
-	}
-
-	// Return subordinate and TA
-	return []CachedEntityStatement{*subordinate, *taStmt}, nil
+	return r.assembleTrustChainFallback(ctx, requestedEntity, topTA, resolveURL, stmt, claims, reqEntityNorm)
 }
 
 // QueryFederationListEndpoint queries a federation list endpoint with optional parameters
 // Implements retry logic with exponential backoff for robust handling of network failures
 func (r *FederationResolver) QueryFederationListEndpoint(ctx context.Context, listEndpoint string, entityType, trustMarked, trustMarkType, intermediate string) ([]string, error) {
-	// Build the request URL with query parameters
-	reqURL := listEndpoint
-
-	params := url.Values{}
-	if entityType != "" {
-		params.Add("entity_type", entityType)
-	}
-	if trustMarked != "" {
-		params.Add("trust_marked", trustMarked)
-	}
-	if trustMarkType != "" {
-		params.Add("trust_mark_type", trustMarkType)
-	}
-	if intermediate != "" {
-		params.Add("intermediate", intermediate)
-	}
-
-	if len(params) > 0 {
-		reqURL += "?" + params.Encode()
-	}
-
-	// Map URL for internal Docker networking
-	reqURL = r.mapURL(reqURL)
+	reqURL := r.mapURL(buildFederationListURL(listEndpoint, entityType, trustMarked, trustMarkType, intermediate))
 	if err := validateFetchURL(reqURL, r.config != nil && r.config.AllowPrivateNetworks); err != nil {
 		return nil, err
 	}
-
 	log.Printf("[RESOLVER] Querying federation list endpoint: %s", reqURL)
 
-	// Retry configuration
 	maxRetries := r.config.MaxRetries
 	if maxRetries == 0 {
-		maxRetries = 3 // Default if not configured
+		maxRetries = 3
 	}
 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			// Exponential backoff: wait 2^attempt seconds
-			backoffDuration := time.Duration(1<<uint(attempt-1)) * time.Second
-			log.Printf("[RESOLVER] Retrying federation list request in %v (attempt %d/%d)", backoffDuration, attempt+1, maxRetries+1)
-
-			select {
-			case <-ctx.Done():
-				return nil, fmt.Errorf("context cancelled during retry backoff: %w", ctx.Err())
-			case <-time.After(backoffDuration):
-				// Continue with retry
+			if err := r.waitFederationListBackoff(ctx, attempt, maxRetries); err != nil {
+				return nil, err
 			}
 		}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-		if err != nil {
-			lastErr = fmt.Errorf("failed to create list request: %w", err)
-			if attempt == maxRetries {
-				break
-			}
-			continue
+		entityIDs, err, retry := r.federationListAttempt(ctx, reqURL)
+		if err == nil {
+			log.Printf("[RESOLVER] Retrieved %d entities from federation list endpoint (attempt %d)", len(entityIDs), attempt+1)
+			return entityIDs, nil
 		}
-
-		resp, err := r.httpClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("federation list request failed: %w", err)
-			// Check if this is a network error that should be retried
-			if r.isRetryableError(err) && attempt < maxRetries {
-				continue
-			}
+		lastErr = err
+		if !retry || attempt == maxRetries {
 			break
 		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			lastErr = fmt.Errorf("federation list request failed with status %d: %s", resp.StatusCode, safeResponseSnippet(body))
-
-			// Retry on server errors (5xx) but not client errors (4xx)
-			if resp.StatusCode >= 500 && attempt < maxRetries {
-				continue
-			}
-			break
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			lastErr = fmt.Errorf("failed to read federation list response: %w", err)
-			if attempt < maxRetries {
-				continue
-			}
-			break
-		}
-
-		// Parse the response - can be either JSON array or JWT per OpenID Federation spec Section 8.2.2
-		var entityIDs []string
-
-		// Check if response is a JWT (starts with "eyJ")
-		bodyStr := strings.TrimSpace(string(body))
-		if strings.HasPrefix(bodyStr, "eyJ") {
-			// Parse as JWT
-			log.Printf("[RESOLVER] Federation list response is JWT, parsing...")
-			entityIDs, err = r.parseFederationListJWT(bodyStr)
-			if err != nil {
-				log.Printf("[RESOLVER] Federation list JWT parsing failed: %v", err)
-				lastErr = fmt.Errorf("failed to parse federation list JWT: %w", err)
-				if attempt < maxRetries {
-					continue
-				}
-				break
-			}
-		} else {
-			// Parse as JSON array
-			if err := json.Unmarshal(body, &entityIDs); err != nil {
-				lastErr = fmt.Errorf("failed to parse federation list response as JSON: %w", err)
-				if attempt < maxRetries {
-					continue
-				}
-				break
-			}
-		}
-
-		log.Printf("[RESOLVER] Retrieved %d entities from federation list endpoint (attempt %d)", len(entityIDs), attempt+1)
-		return entityIDs, nil
 	}
-
 	return nil, fmt.Errorf("federation list query failed after %d attempts: %w", maxRetries+1, lastErr)
 }
 
@@ -1231,33 +745,5 @@ func (r *FederationResolver) parseFederationListJWT(jwtStr string) ([]string, er
 
 // isRetryableError determines if an error should trigger a retry
 func (r *FederationResolver) isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	errStr := strings.ToLower(err.Error())
-
-	// Network connectivity errors
-	if strings.Contains(errStr, "connection refused") ||
-		strings.Contains(errStr, "no such host") ||
-		strings.Contains(errStr, "timeout") ||
-		strings.Contains(errStr, "network is unreachable") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "dial tcp") ||
-		strings.Contains(errStr, "couldn't connect to server") ||
-		strings.Contains(errStr, "connection timed out") ||
-		strings.Contains(errStr, "network unreachable") ||
-		strings.Contains(errStr, "host unreachable") ||
-		strings.Contains(errStr, "temporary failure") ||
-		strings.Contains(errStr, "server misbehaving") {
-		return true
-	}
-
-	// DNS resolution errors
-	if strings.Contains(errStr, "no such host") ||
-		strings.Contains(errStr, "name resolution failure") {
-		return true
-	}
-
-	return false
+	return errorLooksRetryable(err)
 }
