@@ -161,7 +161,6 @@ func jwkSetFromKeyManager(ctx context.Context, km keymanager.AdvancedKeyManager)
 	return &JWKSet{Keys: jwks}
 }
 
-
 // Vault (and similar) backends may append a version suffix to the generated kid.
 func resolveVersionedKid(jwksMap map[string]interface{}, generatedKid string) string {
 	if jwksMap == nil || generatedKid == "" {
